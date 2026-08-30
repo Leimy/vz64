@@ -310,8 +310,8 @@ VZVirtioSoundDevice with a host speaker output stream (and, with
 audiovz.c is the virtio-sound driver.  virtio-sound (PCI
 0x1AF4:0x1059 -- virtio device id 25, modern PCI did 0x1040+25) is a
 virtio 1.0 device with four queues: controlq (0), eventq (1), txq
-(2, playback), rxq (3, capture).  The driver currently implements
-PLAYBACK ONLY, using controlq and txq; eventq and rxq are left
+(2, playback), rxq (3, capture).  The driver implements BOTH
+directions, using controlq, txq and rxq; eventq is left
 unconfigured.
 
 It does not implement the audio(3) filesystem itself: it registers
@@ -328,8 +328,8 @@ the probe runs from audioreset (devaudio's reset, via chandevreset)
 rather than from main().  It:
 
   * probes the device, negotiates VERSION_1 (control feature word 0
-    driven to zero -- no optional sound features), sets up controlq
-    and txq (same vring code as uartvz.c / screen.c), DRIVER_OK;
+    driven to zero -- no optional sound features), sets up controlq,
+    txq and rxq (same vring code as uartvz.c / screen.c), DRIVER_OK;
   * runs the PCM control lifecycle: PCM_INFO (enumerate streams,
     pick the first OUTPUT one) -> SET_PARAMS -> PREPARE.  START is
     deferred to the first period actually written, so an idle
@@ -373,20 +373,38 @@ If no virtio-sound device is present (9vz without -audio), the probe
 finds nothing and #A has no card; everything else runs as before --
 exactly like screen.c staying headless without -gui.
 
-STATUS: PLAYBACK WORKS -- confirmed audible on hardware.  PCM_INFO,
-SET_PARAMS and PREPARE all succeed; the lazy-kproc activation boots
-clean (no kenter panic) and /dev/audio plays.  Live limitations:
+STATUS: PLAYBACK WORKS -- confirmed audible on hardware, and smooth.
+PCM_INFO, SET_PARAMS and PREPARE all succeed; the lazy-kproc
+activation boots clean (no kenter panic) and /dev/audio plays.
 
-  * CHOPPY on jittery network sources.  drainproc posts ONE ~4096-byte
-    period (1024 frames, ~21ms at 48kHz) and BLOCKS on its completion
-    before refilling, so a late ring refill (e.g. internet radio over
-    the network) underruns and is heard as a gap.  The fix (anticipated
-    by the "one in-flight tx period ... can pipeline later" design note)
-    is to pipeline several periods on the txq and reap multiple
-    completions per wakeup, and/or deepen the ring (Nperiod, currently
-    8 = ~170ms).  SomaFM (stable Icecast) is noticeably smoother than
-    flakier streams, but the residual gap is the driver's, not the
-    source's.  NOT yet done.
+CAPTURE IS IMPLEMENTED (rxq + capture kproc; /dev/audio is readable).
+capproc runs caplifecycle (SET_PARAMS -> PREPARE -> START for the
+input stream, serialised against playback on vsnd.ctll) and then
+posts empty periods on rxq, copying completed PCM into the inring
+that audiovzread drains.  It is started lazily on the first read, the
+same way drainproc is started on the first write.  The host must
+actually have a working input stream (9vz -mic, plus the mic
+entitlement and TCC consent); when it does not, every rx period
+errors, so capproc logs ONCE per session, backs off Capfailms rather
+than re-posting at line rate, and gives up after Capmaxfail
+consecutive failures, tearing the stream down so a later open
+restarts clean.  That backoff/give-up discipline exists because the
+first version re-posted failing periods instantly and flooded
+/dev/kmesg.
+
+HISTORICAL CORRECTION: earlier drafts of this section listed
+"CHOPPY on jittery network sources" as a live limitation and blamed
+drainproc's one-period-in-flight tx path.  Playback is not choppy and
+has not been for some time.  Note that drainproc STILL posts one
+~4096-byte period (1024 frames, ~21ms at 48kHz) and waits on its
+completion before refilling -- the proposed txq pipelining was never
+implemented -- so the old diagnosis was never confirmed and should
+not be repeated as fact.  Pipelining several periods and reaping
+several completions per wakeup remains available as an efficiency
+improvement; it is not a fix for an observed defect.
+
+Live limitations:
+
   * NO /dev/audioctl OR /dev/volume CONTROLS.  The driver never sets
     adev->ctl, so any write to /dev/audioctl returns Egreg.  /dev/volume
     is a single 100%-master no-op (Apple exposes no guest mixer; volset
@@ -395,11 +413,10 @@ clean (no kenter panic) and /dev/audio plays.  Live limitations:
     none of that helps a 44.1kHz radio source.  Volume/quality tuning is
     a userspace concern: mixfs "mix" / zuke for volume, pcmconv -o
     s16c2r48000 to resample the source once to the native rate.
-  * CAPTURE (rxq / microphone) is NOT implemented -- /dev/audio is
-    write-only.  It is symmetric to playback (pre-post empty buffers on
-    rxq, wait on completion, set adev->read) and is the next step; it is
-    what the voice pipeline needs.  Host side also needs the mic
-    entitlement + TCC consent.
+  * CAPTURE DEPENDS ON THE HOST.  The guest side is done, but a Mac
+    without the mic entitlement / TCC consent, or a 9vz launched
+    without -mic, has no input stream and reads will fail out (once
+    logged, then a clean give-up) rather than return audio.
 
 Every control reply is still logged ("virtio-snd: ...", decoded by
 sndstatusname) for diagnostics.
@@ -658,26 +675,25 @@ actually exposes, and add a dumper before guessing a fourth time.
     matched PCI device (%T did/rid), the scanout geometry, and
     checks the FEATURES_OK handshake -- so the next boot localises
     the failure instead of just saying "failed".
-  - Audio: PLAYBACK WORKS (confirmed audible on hardware).  audiovz.c
-    presents the audio(3) #A interface via devaudio.c; the host wiring
-    exists (9vz -audio / -mic).  PCM_INFO/SET_PARAMS/PREPARE succeed and
-    the lazy-kproc activation boots clean.  Remaining work, in order of
-    leverage:
-      * txq PIPELINING -- the live limitation.  drainproc posts ONE
-        ~21ms period and blocks on completion before refilling, so a
-        late ring refill (jittery network radio) underruns and the
-        audio is choppy.  Pipeline several periods on the txq + deepen
-        the ring (Nperiod).  This is the one fix that addresses the
-        choppiness at the root rather than working around it.
-      * CAPTURE (rxq / microphone) -- not implemented; /dev/audio is
-        write-only.  Symmetric to playback; what the voice pipeline
-        needs.  Host side also needs the mic entitlement + TCC consent.
+  - Audio: DONE for both directions.  Playback works (confirmed
+    audible on hardware) and is smooth; capture is implemented (rxq +
+    capture kproc, /dev/audio readable) and depends on the host having
+    a real input stream (9vz -mic + mic entitlement + TCC consent).
+    audiovz.c presents the audio(3) #A interface via devaudio.c;
+    PCM_INFO/SET_PARAMS/PREPARE succeed and the lazy-kproc activation
+    boots clean.  Optional remaining work:
+      * txq PIPELINING -- an efficiency change, NOT a fix for a live
+        defect.  drainproc still posts one ~21ms period and waits on
+        its completion before refilling; earlier drafts blamed that
+        for choppiness on jittery network sources, but playback is
+        not choppy and the pipelining was never applied, so the old
+        diagnosis is unconfirmed.  Posting several periods and reaping
+        several completions per wakeup would cut round trips.
       * (optional) wire adev->ctl / a real voltab if guest-side
         speed/volume control is ever wanted -- today /dev/audioctl
         returns Egreg and /dev/volume is a no-op (Apple exposes no
         mixer); volume/quality is done in userspace (mixfs/zuke/pcmconv).
-    See section 4.10 and /usr/dave/9vz-audio-and-fullscreen.md
-    section (c).
+    See section 4.10 and /usr/dave/9vz-audio-and-fullscreen.md.
   - Higher cpu counts (>2) are plausible but unverified -- the
     code has no 2-cpu assumption, but only -cpus 2 has been
     exercised.  Use *gicdebug/*smpdebug if a higher count
@@ -704,7 +720,7 @@ actually exposes, and add a dumper before guessing a fourth time.
                  contract, console-on-screen (see 4.9)
     screen.h     devmouse/screen/swcursor prototypes
     audiovz.c    virtio-sound driver, audio(3) #A card via
-                 devaudio.c, playback only (see 4.10)
+                 devaudio.c, playback + capture (see 4.10)
     bootargs.c   DTB parsing, plan9.ini-style config, cpu MPIDs
                  (cpumpid[]), GIC region (gicrbase/gicrsize)
     pciqemu.c    PCI ECAM config space access

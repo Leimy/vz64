@@ -7,7 +7,7 @@ VZLinuxBootLoader -- no firmware, no U-Boot, no emulated legacy
 hardware.  It boots to an interactive rc prompt on an hjfs root
 filesystem over virtio-blk, with working virtio console, GICv3
 interrupts, ARM virtual timer, virtio networking, SMP (multi-cpu),
-native virtio-gpu graphics, and virtio-sound audio playback.
+native virtio-gpu graphics, and virtio-sound audio.
 
 This port was generated with Claude Opus (Anthropic) and Fable,
 working with a human who ran every build and boot.  The kernel
@@ -148,24 +148,26 @@ works and needs no display device.
 
 Audio
 -----
-Audio (playback) works via a virtio-sound device.  Launch the host
-runner with -audio (9vz -audio ...); it attaches a virtio-sound
-device (PCI 1AF4:1059) with a host speaker output stream.  The
-kernel side is:
+Audio works via a virtio-sound device.  Launch the host runner with
+-audio (9vz -audio ...); it attaches a virtio-sound device (PCI
+1AF4:1059) with a host speaker output stream, and with -mic a host
+microphone input stream as well.  The kernel side is:
 
   * audiovz.c  a virtio-sound driver that registers an audio(3)
                card with devaudio.c (addaudiocard), so the guest
                gets the standard #A interface: /dev/audio (write
-               PCM to play), /dev/volume, /dev/audioctl,
-               /dev/audiostat.  PLAYBACK ONLY for now.
+               PCM to play, read to capture), /dev/volume,
+               /dev/audioctl, /dev/audiostat.
   * #A (audio) is in the vz config; audiovz is in the link section.
 
 The virtio 1.0 handshake (PCI cap walk, feature negotiation -- only
 VIRTIO_F_VERSION_1, control word 0 driven to zero -- queue setup,
 the sleep-on-used-ring completion discipline) is the same pattern as
 screen.c and uartvz.c.  The PCM lifecycle is run at probe time:
-PCM_INFO (enumerate, pick the first OUTPUT stream) -> SET_PARAMS ->
-PREPARE; START is deferred to the first period actually written.
+PCM_INFO (enumerate, pick the first OUTPUT stream and the first
+INPUT stream) -> SET_PARAMS -> PREPARE; playback START is deferred
+to the first period actually written, capture START is issued
+immediately (the device must be recording for rx to complete).
 SET_PARAMS probes a most-likely-first candidate list (S16_LE/48000
 then /44100, stereo) the way screen.c's gpucreate2d() probes pixel
 formats, since Apple's backend is pickier than QEMU's.  Data flows
@@ -193,18 +195,28 @@ the probe finds nothing and #A has no card (the serial console and
 everything else still work) -- exactly like screen.c staying
 headless without -gui.
 
-STATUS: PLAYBACK WORKS -- confirmed audible on hardware.  Known
-limitations: (1) audio is choppy on jittery network sources because
-the tx path posts one ~21ms period and blocks on completion before
-refilling (the fix is txq pipelining + a deeper ring); (2) there is
-nothing to write to /dev/audioctl (returns Egreg) and /dev/volume is
-a 100%-master no-op, since Apple exposes no guest mixer -- do
-volume/quality in userspace (mixfs/zuke; pcmconv to the native
-48000Hz); output is fixed at 48000Hz/S16/2ch.  Capture (microphone,
-the rx virtqueue) is not implemented -- /dev/audio is write-only --
-and is the next step.  See the working notes
-(/usr/dave/9vz-audio-and-fullscreen.md, section (c)) for the pipelining
-fix, the capture plan, and the userspace playback recipes.
+STATUS: PLAYBACK WORKS -- confirmed audible on hardware, and smooth.
+An earlier draft of these notes described playback as choppy on
+jittery network sources and blamed the one-period-in-flight tx path;
+that is no longer the observed behaviour and has not been for some
+time.  Note that the tx path still posts one ~21ms period and waits
+for its completion before refilling -- so the pipelining fix was
+never applied, which means the old diagnosis was never confirmed.
+Treat txq pipelining as an untaken optimisation, not a known defect.
+
+CAPTURE is implemented (rxq, capture kproc, /dev/audio reads).  It
+needs the host side to actually have a working input stream: 9vz
+-mic, plus the mic entitlement and TCC consent on the Mac.  When the
+host has no usable input every rx period errors, so capproc logs
+once, backs off, and gives up after Capmaxfail failures rather than
+spinning; closing and re-opening /dev/audio restarts it clean.
+
+Remaining limitation: there is nothing to write to /dev/audioctl
+(returns Egreg) and /dev/volume is a 100%-master no-op, since Apple
+exposes no guest mixer -- do volume/quality in userspace (mixfs/zuke;
+pcmconv to the native 48000Hz).  Output is fixed at 48000Hz/S16/2ch.
+See the working notes (/usr/dave/9vz-audio-and-fullscreen.md) for the
+userspace playback recipes.
 
 Done since first bring-up
 -------------------------
@@ -224,14 +236,15 @@ Done since first bring-up
 
 TODO
 ----
-  * audiovz: playback works.  Next, txq pipelining (post several
-    periods + deepen the ring) to fix the choppiness on jittery
-    network sources -- the tx path currently posts one ~21ms period
-    and blocks on completion before refilling.  Then add capture (the
-    rx virtqueue) so /dev/audio reads work -- needed for the voice
-    pipeline.  /dev/audioctl/-volume controls are unwired (Apple
-    exposes no mixer); volume/quality is done in userspace.  See
-    /usr/dave/9vz-audio-and-fullscreen.md section (c).
+  * audiovz: playback and capture are both implemented.  Optional
+    work, in rough order of leverage: txq pipelining (post several
+    periods + reap several completions per wakeup) -- an efficiency
+    change, not a fix for a live defect, since playback is smooth as
+    it stands; and wiring adev->ctl / a real voltab if guest-side
+    speed or volume control is ever wanted (today /dev/audioctl
+    returns Egreg and /dev/volume is a no-op, because Apple exposes
+    no guest mixer; volume/quality is done in userspace).  See
+    /usr/dave/9vz-audio-and-fullscreen.md.
   * virtio-gpu hardware cursor (currently swcursor).
   * virtio-gpu RESIZE / multi-scanout (VZ exposes one scanout;
     the host -width/-height set it; guest-driven mode set via
@@ -255,7 +268,7 @@ Files
     uartvz.c     virtio-console driver
     screen.c     virtio-gpu framebuffer (devdraw screen.c contract)
     screen.h     devmouse/screen/swcursor prototypes
-    audiovz.c    virtio-sound driver (audio(3) #A; playback only)
+    audiovz.c    virtio-sound driver (audio(3) #A; playback+capture)
     bootargs.c   DTB / plan9.ini-style config
     pciqemu.c    PCI ECAM access
     sysreg.c devrtc.c             sysreg helpers, PL031 RTC
