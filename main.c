@@ -258,7 +258,6 @@ main(uintptr dtb)
 	timersinit();
 	pageinit();
 	procinit0();
-	initseg();
 	links();
 	screeninit();
 	chandevreset();
