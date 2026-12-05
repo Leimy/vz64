@@ -326,6 +326,14 @@ intrsoff(void)
 		;
 }
 
+/* GICR_CTLR.RWP is bit 3 in the redistributor for this CPU. */
+static void
+gicrwaitrwp(volatile u32int *rregs)
+{
+	while(rregs[GICR_CTLR] & (1<<3))
+		;
+}
+
 void
 intrinit(void)
 {
@@ -391,19 +399,16 @@ intrinit(void)
 		rregs[GICR_IGROUPR0 + (i/32)] = -1;
 
 		rregs[GICR_ISENABLER0 + (i/32)] = -1;
-		while(rregs[GICR_CTLR]&(1<<3))
-			;
+		gicrwaitrwp(rregs);
 		rregs[GICR_ICENABLER0 + (i/32)] = -1;
-		while(dregs[GICD_CTLR]&(1<<31))
-			;
+		gicrwaitrwp(rregs);
 		rregs[GICR_ICACTIVER0 + (i/32)] = -1;
 	}
 	for(i = 0; i < n; i += 4){
 		rregs[GICR_IPRIORITYR0 + (i/4)] = 0;
 	}
 	coherence();
-	while(rregs[GICR_CTLR]&(1<<3))
-		;
+	gicrwaitrwp(rregs);
 
 	coherence();
 
@@ -511,8 +516,7 @@ gicintrinit(int irq, void (*f)(Ureg*, void*), void *a, int enable)
 		coherence();
 		rregs[GICR_ISENABLER0] = 1 << (intid%32);
 		coherence();
-		while(rregs[GICR_CTLR]&(1<<3))
-			;
+		gicrwaitrwp(rregs);
 	} else {
 		dregs[GICD_IPRIORITYR0 + (intid/4)] |= prio << ((intid%4) << 3);
 		dregs[GICD_TARGETSR0 + (intid/4)] |= (1<<cpu) << ((intid%4) << 3);
