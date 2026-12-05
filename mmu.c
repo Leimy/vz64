@@ -4,8 +4,6 @@
 #include "dat.h"
 #include "fns.h"
 
-#define INITMAP	(ROUND((uintptr)end + BY2PG, PGLSZ(1))-KZERO)
-
 void
 mmu1init(void)
 {
@@ -14,6 +12,7 @@ mmu1init(void)
 		panic("mmu1init: no memory for mmutop");
 	memset(m->mmutop, 0, L1TOPSIZE);
 	mmuswitch(nil, 0);
+	flushlocaltlb();	/* retire this CPU's bootstrap identity translations */
 }
 
 /* KZERO maps the first 1GB of ram */
@@ -104,15 +103,7 @@ l1map(uintptr va, uintptr pa, uintptr pe, uintptr attr)
 			continue;
 		}
 		if(l1[PTL1X(va, 1)] & PTEVALID) {
-			if((l1[PTL1X(va, 1)] & PTETABLE) != PTETABLE){
-				/*
-				 * Already mapped as a large block (e.g. by mmu0init).
-				 * Skip to the next block-sized boundary.
-				 */
-				va += PGLSZ(1) - (va & (PGLSZ(1)-1));
-				pa += PGLSZ(1) - (pa & (PGLSZ(1)-1));
-				continue;
-			}
+			assert((l1[PTL1X(va, 1)] & PTETABLE) == PTETABLE);
 			l0 = KADDR(l1[PTL1X(va, 1)] & -PGLSZ(0));
 		} else {
 			l0 = rampage();

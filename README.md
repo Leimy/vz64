@@ -96,9 +96,11 @@ VZ-specific adaptations, each of which was a bring-up bug first:
     genuinely wait for the device's used index before reusing
     descriptors -- VZ's backend is a concurrent host thread,
     not a synchronous emulator.
-  * mmu0init block-maps all of guest RAM up front (VZ places the
-    DTB near the top of RAM); l1map() later skips entries that
-    are already valid 2MB blocks.
+  * The temporary identity map lets bootargsinit read the DTB near
+    the top of RAM. The permanent bootstrap map covers the kernel image.
+    A reserved page below the boot page tables holds the exception
+    vectors and system-register stubs in the executable text mapping.
+    Ordinary allocator RAM is execute-never at both EL1 and EL0.
 
 Memory map (see mem.h): guest RAM at IPA 0x70000000 (VDRAM),
 kernel text at 0x70100000 (KTZERO), GICv3 at 0x10000000, PL031

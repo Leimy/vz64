@@ -301,17 +301,16 @@ parsedevtree(uchar *base, uintptr len)
 void
 bootargsinit(uintptr dtb)
 {
-	void *va;
 	uintptr len;
 
 	if(dtb < VDRAM-KZERO || (len = cankaddr(dtb)) == 0){
 		plan9iniinit(BOOTARGS, 0);
 		return;
 	}
-	va = KADDR(dtb);
 
 	plan9iniinit(BOOTARGS, 0);
-	if(parsedevtree(va, len) == 0){
+	/* TTBR0 still identity-maps the DTB; all retained values are copied. */
+	if(parsedevtree((void*)dtb, len) == 0){
 		/* user can provide fewer ncpu */
 		if(findconf("*ncpu") < 0){
 			snprint(ncpu, sizeof(ncpu), "%d", cpus);

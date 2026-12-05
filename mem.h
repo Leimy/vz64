@@ -64,6 +64,10 @@
 
 #define KSEG0		(0xFFFFFFFE00000000ULL)
 
+/* Physical limits, also evaluated with the MMU off during bootstrap. */
+#define TEXTBLOCKEND	ROUND((uintptr)etext & ~KZERO, PGLSZ(1))
+#define INITMAP		ROUND(((uintptr)end & ~KZERO) + BY2PG, PGLSZ(1))
+
 /* temporary identity map for TTBR0 (using only top-level) */
 #define L1BOT		((L1-L1TOPSIZE)&-BY2PG)
 
