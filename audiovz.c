@@ -170,11 +170,19 @@ enum {
 	 * failing periods forever, burning CPU and (before the one-shot
 	 * log flag) flooding /dev/kmesg.  After this many consecutive
 	 * failures with nothing captured, capproc gives up and tears the
-	 * capture stream down; a later read restarts it clean.
+	 * capture stream down; a new reader can start another session.
 	 */
 	Capmaxfail	= 32,
 	/* backoff between failing rx periods (ms) so a dead mic does not spin */
 	Capfailms	= 200,
+};
+
+enum {
+	Capidle,	/* available for a new reader */
+	Caprunning,	/* worker owns capture setup, RX and teardown */
+	Capclosing,	/* previous reader closed, worker is stopping */
+	Capended,	/* return EOF until this reader closes */
+	Capbroken,	/* device did not release the stream */
 };
 
 typedef struct Vqueue Vqueue;
@@ -315,9 +323,8 @@ static struct {
 	int	capchmin;
 	int	capchmax;
 	int	capstarted;	/* capture START issued */
-	int	capready;	/* capture PCM lifecycle done; may read */
-	int	capstop;	/* read side closed: capproc should tear down */
-	int	caplogged;	/* rx-failure already logged once this session */
+	int	capprepared;	/* RELEASE needed even if START fails */
+	int	capstate;	/* transitions serialized by startl */
 	int	capfmt;
 	int	caprate;
 	int	capchans;
@@ -333,7 +340,6 @@ static struct {
 
 	/* a kproc fills inring <- rxq */
 	Rendez	ckr;
-	int	ckproc;		/* capture kproc created */
 
 	/* control scratch (single in-flight control command) */
 	uchar	cmd[256];
@@ -527,13 +533,19 @@ static void
 qwait(Vqueue *q)
 {
 	if(cansleep()){
-		while(!qhasroom(q))
+		while(!qhasroom(q)){
+			/* A note cannot cancel a submitted control or PCM request. */
+			if(waserror())
+				continue;
 			tsleep(q, qhasroom, q, 5);
+			poperror();
+		}
 	} else {
 		while(!qhasroom(q))
 			coherence();
 	}
 	q->lastused = q->used->idx;
+	coherence();
 }
 
 /*
@@ -953,10 +965,10 @@ rxperiod(uchar *data, int len)
 
 	/*
 	 * Wait for the device to fill this period, but stay responsive to
-	 * capstop (read side closed) and card teardown so a kill during a
+	 * the read side closing so a kill during a
 	 * never-completing rx period (dead mic) does not hang the kproc.
 	 * Like qwait, sleep on the completion interrupt when possible and
-	 * poll otherwise; caprxready also wakes on capstop/!present/failed.
+	 * poll otherwise; caprxready also wakes on close.
 	 */
 	if(cansleep()){
 		while(!caprxready(q))
@@ -966,7 +978,7 @@ rxperiod(uchar *data, int len)
 			coherence();
 	}
 	if(!qhasroom(q)){
-		/* woke for capstop/teardown, not a completion */
+		/* woke for close, not a completion */
 		return -1;
 	}
 	q->lastused = q->used->idx;
@@ -1045,6 +1057,7 @@ drainproc(void *)
 		vsnd.failed = 1;
 		vsnd.present = 0;
 		wakeup(&vsnd.outring.r);
+		wakeup(&vsnd.inring.r);
 		pexit("audiovz activation failed", 1);
 	}
 
@@ -1061,6 +1074,7 @@ drainproc(void *)
 		vsnd.failed = 1;
 		vsnd.present = 0;
 		wakeup(&vsnd.outring.r);
+		wakeup(&vsnd.inring.r);
 		pexit("audiovz pcm setup failed", 1);
 	}
 	if(vsnd.adev != nil)
@@ -1076,6 +1090,7 @@ drainproc(void *)
 	 * ring -- a deadlock.
 	 */
 	wakeup(&vsnd.outring.r);
+	wakeup(&vsnd.inring.r);
 
 	for(;;){
 		while(buffered(&vsnd.outring) <= 0)
@@ -1119,62 +1134,56 @@ drainproc(void *)
 	pexit("audiovz drain exiting", 1);
 }
 
-/*
- * Predicate for a blocked reader (audiovzread): the capture ring has
- * data to read, OR the card is gone, OR capture has stopped/given up
- * (capstop set, or the capture kproc is no longer running and capture
- * is not ready) so the reader should give up rather than hang.
- */
+/* The single audio reader waits here for discovery, data, or teardown. */
+static int
+capcanstart(void *)
+{
+	return vsnd.failed || (vsnd.ready && vsnd.capstate != Capclosing);
+}
+
+static int
+capstopped(void *)
+{
+	return vsnd.capstate != Caprunning;
+}
+
 static int
 indata(void *)
 {
-	return buffered(&vsnd.inring) > 0 || !vsnd.present || vsnd.failed
-		|| vsnd.capstop || (!vsnd.capready && !vsnd.ckproc);
+	return buffered(&vsnd.inring) > 0 || capstopped(nil);
 }
 
-/*
- * Predicate for the capture kproc: an rx period completed, OR the read
- * side asked us to stop, OR the card went away.  capproc sleeps on this
- * (via the rx Rendez) instead of spinning, so a dead-mic failure path
- * backs off rather than busy-looping.
- */
 static int
 caprxready(void *)
 {
-	return qhasroom(&vsnd.rx) || vsnd.capstop || !vsnd.present || vsnd.failed;
+	return qhasroom(&vsnd.rx) || capstopped(nil);
 }
 
-/*
- * Quiesce the capture stream and reset capture state so a later read
- * can restart it from scratch.  Runs on the capture kproc's KSTACK as
- * it exits (or after a give-up).  Best-effort: STOP+RELEASE the capture
- * stream, drop any stale rx completions, reset the capture ring, and
- * clear the per-session flags (capstarted/capready/capstop/caplogged)
- * and ckproc so audiovzcapstart() will spawn a fresh kproc next time.
- */
 static void
 capteardown(void)
 {
-	if(vsnd.capstarted){
+	int released = 1;
+
+	if(vsnd.capprepared){
 		qlock(&vsnd.ctll);
-		pcmsimpleid(vsnd.capstreamid, RPcmStop);
-		pcmsimpleid(vsnd.capstreamid, RPcmRelease);
+		if(vsnd.capstarted)
+			pcmsimpleid(vsnd.capstreamid, RPcmStop);
+		released = pcmsimpleid(vsnd.capstreamid, RPcmRelease) == 0;
 		qunlock(&vsnd.ctll);
+		/* RELEASE returns outstanding RX buffers to the driver. */
+		if(released)
+			vsnd.rx.lastused = vsnd.rx.used->idx;
 	}
+	vsnd.capstarted = vsnd.capprepared = 0;
 
-	/* drop any rx completions the device may still post */
-	vsnd.rx.lastused = vsnd.rx.used->idx;
-
-	/* reset the capture ring so stale PCM is not read next session */
-	vsnd.inring.ri = vsnd.inring.wi = 0;
-
-	vsnd.capstarted = 0;
-	vsnd.capready = 0;
-	vsnd.capstop = 0;
-	vsnd.caplogged = 0;
-	vsnd.ckproc = 0;
-
-	/* wake any reader still blocked so it returns short */
+	qlock(&vsnd.startl);
+	if(!released)
+		vsnd.capstate = Capbroken;
+	else if(vsnd.capstate == Capclosing)
+		vsnd.capstate = Capidle;
+	else
+		vsnd.capstate = Capended;
+	qunlock(&vsnd.startl);
 	wakeup(&vsnd.inring.r);
 }
 
@@ -1189,22 +1198,24 @@ capteardown(void)
  * instantly, spun the CPU, and flooded /dev/kmesg with "rx period
  * failed"), this loop:
  *   - sleeps on the rx Rendez (caprxready) rather than spinning;
- *   - logs the FIRST failure of the session ONCE (caplogged), never the
+ *   - logs the FIRST failure of the session ONCE, never the
  *     rest, regardless of any intervening OK periods;
  *   - backs off Capfailms on a failing period instead of re-posting at
  *     line rate;
  *   - gives up after Capmaxfail consecutive failures with nothing
- *     captured, tearing the capture stream down (a later read restarts);
- *   - exits promptly when the read side closes (capstop) or the card
+ *     captured, returning EOF until the reader closes;
+ *   - exits promptly when the read side closes or the card
  *     goes away.
  */
 static void
 capproc(void *)
 {
-	int n, nfail;
+	int n, nfail, logged;
 
-	while(waserror())
-		;
+	if(waserror()){
+		capteardown();
+		pexit("audiovz capture interrupted", 1);
+	}
 
 	/*
 	 * The capture PCM lifecycle runs here, on a real KSTACK with
@@ -1212,29 +1223,29 @@ capproc(void *)
 	 * in drainproc), so we just need SET_PARAMS/PREPARE/START for
 	 * the capture stream.
 	 */
-	if(caplifecycle() < 0){
-		print("virtio-snd: capture lifecycle failed; no mic\n");
+	if(!capstopped(nil) && caplifecycle() < 0){
+		print("virtio-snd: capture lifecycle failed\n");
+		poperror();
 		capteardown();
 		pexit("audiovz capture failed", 1);
 	}
 
-	nfail = 0;
-	for(;;){
-		if(!vsnd.capready || vsnd.capstop || !vsnd.present || vsnd.failed)
-			break;
-
+	logged = nfail = 0;
+	while(!capstopped(nil)){
 		n = rxperiod(vsnd.rxbuf, Period);
 		if(n <= 0){
+			if(capstopped(nil))
+				break;
 			/*
 			 * Persistent rx failure is the no-working-mic case.
 			 * Log once per session, back off so we do not spin,
 			 * and give up after Capmaxfail in a row.
 			 */
-			if(!vsnd.caplogged){
+			if(!logged){
 				print("virtio-snd: rx period failed "
 					"(no working host input?); "
 					"backing off\n");
-				vsnd.caplogged = 1;
+				logged = 1;
 			}
 			if(++nfail >= Capmaxfail){
 				print("virtio-snd: capture gave up after %d "
@@ -1242,7 +1253,7 @@ capproc(void *)
 					nfail);
 				break;
 			}
-			tsleep(&vsnd.ckr, return0, nil, Capfailms);
+			tsleep(&vsnd.ckr, capstopped, nil, Capfailms);
 			continue;
 		}
 		nfail = 0;
@@ -1251,6 +1262,7 @@ capproc(void *)
 		wakeup(&vsnd.inring.r);
 	}
 
+	poperror();
 	capteardown();
 	pexit("audiovz capture exiting", 1);
 }
@@ -1290,23 +1302,22 @@ audiovzstart(void)
  * The capture kproc runs caplifecycle (SET_PARAMS/PREPARE/START
  * for the capture stream) then loops posting rx periods.
  */
-static void
+static int
 audiovzcapstart(void)
 {
-	if(!vsnd.present || vsnd.ckproc || vsnd.failed)
-		return;
-	if(vsnd.capstreamid < 0)
-		return;
-
-	/* ensure device activation has been kicked off */
 	audiovzstart();
+	sleep(&vsnd.inring.r, capcanstart, nil);
+	if(vsnd.failed || vsnd.capstreamid < 0 || vsnd.capstate == Capbroken)
+		return 0;
 
 	qlock(&vsnd.startl);
-	if(vsnd.present && !vsnd.ckproc && !vsnd.failed && vsnd.capstreamid >= 0){
-		vsnd.ckproc = 1;
+	if(vsnd.capstate == Capidle){
+		vsnd.inring.ri = vsnd.inring.wi = 0;
+		vsnd.capstate = Caprunning;
 		kproc("audiovzcap", capproc, nil);
 	}
 	qunlock(&vsnd.startl);
+	return 1;
 }
 
 /*
@@ -1324,7 +1335,8 @@ audiovzread(Audio *, void *vp, long n, vlong)
 	 * kproc (which runs caplifecycle) now that we are in process
 	 * context with up != nil.
 	 */
-	audiovzcapstart();
+	if(n == 0 || !audiovzcapstart())
+		return 0;
 
 	p = vp;
 	e = p + n;
@@ -1332,7 +1344,7 @@ audiovzread(Audio *, void *vp, long n, vlong)
 	while(p < e){
 		if((m = readring(ring, p, e - p)) <= 0){
 			sleep(&ring->r, indata, nil);
-			if(!vsnd.present || vsnd.failed)
+			if(capstopped(nil) && buffered(ring) == 0)
 				break;
 			continue;
 		}
@@ -1416,19 +1428,15 @@ audiovzclose(Audio *, int mode)
 	}
 
 	if(mode == OREAD || mode == ORDWR){
-		/*
-		 * Read side closed (e.g. `cat /dev/audio` was killed).  Tell
-		 * the capture kproc to stop and tear down: set capstop and
-		 * wake it (on the rx Rendez and its own ckr) plus any reader
-		 * still blocked in audiovzread.  Without this the capture
-		 * kproc would loop forever -- the failure-storm bug.
-		 */
-		if(vsnd.ckproc){
-			vsnd.capstop = 1;
-			wakeup(&vsnd.rx);
-			wakeup(&vsnd.ckr);
-			wakeup(&vsnd.inring.r);
-		}
+		qlock(&vsnd.startl);
+		if(vsnd.capstate == Capended)
+			vsnd.capstate = Capidle;
+		else if(vsnd.capstate == Caprunning)
+			vsnd.capstate = Capclosing;
+		qunlock(&vsnd.startl);
+		wakeup(&vsnd.rx);
+		wakeup(&vsnd.ckr);
+		wakeup(&vsnd.inring.r);
 	}
 }
 
@@ -1770,23 +1778,6 @@ pcmlifecycle(void)
 static int
 caplifecycle(void)
 {
-	Sndpcmhdr h;
-	u32int t;
-
-	if(vsnd.capstreamid < 0)
-		return -1;
-
-	/*
-	 * Wait until the device is activated and the playback lifecycle
-	 * is done (vsnd.ready or vsnd.failed).  The capture kproc starts
-	 * in parallel with drainproc; we need sndactivate to have finished
-	 * so the control queue is live.
-	 */
-	while(!vsnd.ready && !vsnd.failed)
-		tsleep(&vsnd.ckr, return0, nil, 50);
-	if(vsnd.failed)
-		return -1;
-
 	/*
 	 * Serialise control-queue access with vsnd.ctll.  The playback
 	 * side can issue RPcmStart from drainproc concurrently, and both
@@ -1800,33 +1791,21 @@ caplifecycle(void)
 		return -1;
 	}
 
-	/* PREPARE the capture stream */
-	memset(&h, 0, sizeof h);
-	h.code = RPcmPrepare;
-	h.stream_id = vsnd.capstreamid;
-	t = ctlcmd(&h, WSndpcmhdr, vsnd.resp, WSndhdr);
-	if(t != SOk){
-		print("virtio-snd: capture prepare: %s (%#ux)\n",
-			sndstatusname(t), t);
+	if(pcmsimpleid(vsnd.capstreamid, RPcmPrepare) < 0){
 		qunlock(&vsnd.ctll);
 		return -1;
 	}
-
-	/* START the capture stream immediately so the device begins recording */
-	memset(&h, 0, sizeof h);
-	h.code = RPcmStart;
-	h.stream_id = vsnd.capstreamid;
-	t = ctlcmd(&h, WSndpcmhdr, vsnd.resp, WSndhdr);
-	if(t != SOk){
-		print("virtio-snd: capture start: %s (%#ux)\n",
-			sndstatusname(t), t);
+	vsnd.capprepared = 1;
+	if(capstopped(nil)){
+		qunlock(&vsnd.ctll);
+		return 0;
+	}
+	if(pcmsimpleid(vsnd.capstreamid, RPcmStart) < 0){
 		qunlock(&vsnd.ctll);
 		return -1;
 	}
-	qunlock(&vsnd.ctll);
-
 	vsnd.capstarted = 1;
-	vsnd.capready = 1;
+	qunlock(&vsnd.ctll);
 	print("virtio-snd: capture ready (%dHz %dch)\n",
 		vsnd.capspeed, vsnd.capchans);
 	return 0;
