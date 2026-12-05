@@ -368,8 +368,8 @@ ctlhasroom(void *v)
 }
 
 /*
- * Wait for the host to complete the single in-flight control
- * command.  Three contexts call into here:
+ * Choose how to wait for control-queue completions.
+ * Three contexts call into here:
  *   - normal draw/flush path (process context, islo()): sleep on
  *     the queue interrupt so the cpu is free to run other procs
  *     and, crucially, to take virtio-blk/-net/timer interrupts.
@@ -396,26 +396,23 @@ cansleep(void)
 }
 
 static void
-ctlwait(Vqueue *q)
+ctlwait(Vqueue *q, u16int want)
 {
-	if(cansleep()){
-		/*
-		 * tsleep, not sleep: a short timeout is a safety net in
-		 * case the host's used-ring interrupt is not delivered
-		 * the way we expect (then we wake on the timeout, re-poll
-		 * the predicate, and make progress).  When the interrupt
-		 * does arrive -- the normal case -- the wakeup returns us
-		 * immediately, well under the timeout.  Either way the cpu
-		 * is free to run other procs and take device interrupts
-		 * while we wait, which is the whole point.
-		 */
-		while(!ctlhasroom(q))
+	while((q->lastused = q->used->idx) != want){
+		if(cansleep()){
+			/*
+			 * Posted descriptors and their buffers belong to the
+			 * device until completion. A note can interrupt tsleep;
+			 * recheck the ring with the same submitter still in charge.
+			 */
+			if(waserror())
+				continue;
 			tsleep(q, ctlhasroom, q, 5);
-	} else {
-		while(!ctlhasroom(q))
+			poperror();
+		}else
 			coherence();
 	}
-	q->lastused = q->used->idx;
+	coherence();	/* observe device writes before reading the response */
 }
 
 /*
@@ -455,7 +452,7 @@ ctlcmd(void *cmd, int cmdlen, void *resp, int resplen)
 	vout16(&q->notify, 0, Vctlq);
 	iunlock(&vgpu.il);
 
-	ctlwait(q);
+	ctlwait(q, q->avail->idx);
 
 	rh = resp;
 	return rh->type;
@@ -575,25 +572,7 @@ gpuxferflush(int resid, Rectangle r, ulong stride)
 	vout16(&q->notify, 0, Vctlq);
 	iunlock(&vgpu.il);
 
-	/*
-	 * Wait for both completions.  ctlhasroom(q) is true while the
-	 * device has produced a used entry we have not yet retired;
-	 * sleep on it (interrupts stay on) until we have retired both
-	 * heads (lastused has caught up to want).
-	 */
-	for(;;){
-		ilock(&vgpu.il);
-		while(q->used->idx != q->lastused)
-			q->lastused++;
-		i = (u16int)(want - q->lastused) != 0;
-		iunlock(&vgpu.il);
-		if(!i)
-			break;
-		if(cansleep())
-			tsleep(q, ctlhasroom, q, 5);	/* timeout = safety net */
-		else
-			coherence();
-	}
+	ctlwait(q, want);
 
 	if(r0->type != RespOkNodata || r1->type != RespOkNodata)
 		return -1;
