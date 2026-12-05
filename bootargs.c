@@ -9,7 +9,6 @@ static char *confname[MAXCONF];
 static char *confval[MAXCONF];
 static int nconf;
 static char maxmem[256];
-static int cpus;
 static char ncpu[256];
 
 /*
@@ -21,7 +20,7 @@ static char ncpu[256];
  * CPU_ON rather than synthesising aff0 = machno.
  */
 uvlong	cpumpid[MAXMACH];
-int	ncpumpid;
+int	ndtbcpu;	/* all CPUs presented, including those beyond MAXMACH */
 
 /*
  * GIC distributor and redistributor regions, taken from the
@@ -216,16 +215,15 @@ devtreeprop(char *path, char *key, void *val, int len)
 		 * (big-endian, high cell first).  Record it so
 		 * mpinit can target the real cpu with PSCI CPU_ON.
 		 */
-		if(ncpumpid < MAXMACH){
+		if(ndtbcpu < nelem(cpumpid)){
 			if(len >= 8)
-				cpumpid[ncpumpid] = (uvlong)beget4(p)<<32 | beget4(p+4);
+				cpumpid[ndtbcpu] = (uvlong)beget4(p)<<32 | beget4(p+4);
 			else if(len >= 4)
-				cpumpid[ncpumpid] = beget4(p);
+				cpumpid[ndtbcpu] = beget4(p);
 			else
-				cpumpid[ncpumpid] = cpus;
-			ncpumpid++;
+				cpumpid[ndtbcpu] = ndtbcpu;
 		}
-		cpus++;
+		ndtbcpu++;
 		return;
 	}
 	if(strncmp(path, "/chosen", 7) == 0 && strcmp(key, "bootargs") == 0){
@@ -313,7 +311,7 @@ bootargsinit(uintptr dtb)
 	if(parsedevtree((void*)dtb, len) == 0){
 		/* user can provide fewer ncpu */
 		if(findconf("*ncpu") < 0){
-			snprint(ncpu, sizeof(ncpu), "%d", cpus);
+			snprint(ncpu, sizeof(ncpu), "%d", ndtbcpu);
 			addconf("*ncpu", ncpu);
 		}
 	}
@@ -328,7 +326,7 @@ bootargsinit(uintptr dtb)
 			"  gicr base %#llux size %#llux  (%d cpus -> per-cpu %#llux)\n",
 			gicpath[0] ? gicpath : "(not found by compatible)",
 			gicdbase, gicdsize, gicrbase, gicrsize,
-			cpus, (cpus > 0 && gicrsize != 0) ? gicrsize/cpus : 0ULL);
+			ndtbcpu, ndtbcpu > 0 ? gicrsize/ndtbcpu : 0ULL);
 }
 
 char*

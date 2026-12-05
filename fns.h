@@ -179,7 +179,7 @@ extern void pciintrdisable(int tbdf, void (*f)(Ureg*, void*), void *a);
 /* bootargs */
 extern void bootargsinit(uintptr);
 extern uvlong cpumpid[];
-extern int ncpumpid;
+extern int ndtbcpu;
 extern uvlong gicdbase, gicdsize;
 extern uvlong gicrbase, gicrsize;
 

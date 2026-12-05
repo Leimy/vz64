@@ -24,7 +24,9 @@ Status
 Working: boot to rc prompt and drawterm-in, on a stock 9front
 arm64 disk image (hjfs).  SMP works: a multi-cpu guest (9vz
 default -cpus 2, *ncpu unset) boots cleanly with the secondary
-cpus online.  *ncpu=1 still forces a single-cpu boot.
+cpus online.  *ncpu limits how many of the presented CPUs start.  If
+PSCI rejects a CPU_ON request, the kernel reports the target and error
+on the console and boots with the CPUs already started.
 
 Booting it
 ----------

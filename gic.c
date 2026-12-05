@@ -279,19 +279,15 @@ getrregs(int machno)
 	 * Affinity match failed (VZ zeroes the field).  Fall back to
 	 * positional indexing: cpu N uses the Nth redistributor.
 	 *
-	 * The per-cpu redistributor size (stride) is GICRFRAME unless
-	 * the device tree advertised a redistributor region whose size
-	 * divides evenly by the cpu count -- in which case that quotient
-	 * is the authoritative stride (it accounts for GICv4/VLPI
-	 * layouts where each cpu's redistributor is 0x40000, not
-	 * 0x20000).  This is the guest-visible equivalent of Apple's
-	 * hv_gic_get_redistributor_size(): total region / ncpu.
+	 * The DTB region covers all presented CPUs, including CPUs omitted
+	 * by *ncpu. Use its per-CPU stride when it is a whole number of
+	 * GICRFRAMEs; otherwise keep the default RD+SGI pair size.
 	 */
 	{
 		uintptr stride = GICRFRAME;
 
-		if(gicrsize != 0 && conf.nmach > 0){
-			uintptr s = (uintptr)(gicrsize / conf.nmach);
+		if(ndtbcpu > 0 && gicrsize % ndtbcpu == 0){
+			uintptr s = (uintptr)(gicrsize / ndtbcpu);
 			if(s >= GICRFRAME && (s % GICRFRAME) == 0)
 				stride = s;
 		}
