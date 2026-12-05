@@ -121,6 +121,7 @@ extern void intrdisable(int, void (*)(Ureg*, void*), void*, int, char*);
 extern int irq(Ureg*);
 extern void fiq(Ureg*);
 extern void dumprregs(void);
+extern void gicspiintrinit(int, void (*)(Ureg*, void*), void*);
 extern void gicspimask(int intid, int mask);
 extern int gicspienabled(int intid);
 extern u32int giclastintid;

@@ -470,20 +470,12 @@ fiq(Ureg *ureg)
 	syswr(ICC_EOIR1_EL1, intid);
 }
 
-void
-intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
+static void
+gicintrinit(int irq, void (*f)(Ureg*, void*), void *a, int enable)
 {
 	Vctl *v;
 	u32int intid;
 	int cpu, prio;
-
-	if(BUSTYPE(tbdf) == BusPCI){
-		pciintrenable(tbdf, f, a);
-		return;
-	}
-
-	if(tbdf != BUSUNKNOWN)
-		return;
 
 	prio = 0x80;
 	intid = irq;
@@ -525,12 +517,26 @@ intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
 		dregs[GICD_IPRIORITYR0 + (intid/4)] |= prio << ((intid%4) << 3);
 		dregs[GICD_TARGETSR0 + (intid/4)] |= (1<<cpu) << ((intid%4) << 3);
 		coherence();
-		dregs[GICD_ISENABLER0 + (intid/32)] = 1 << (intid%32);
-		coherence();
-		while(dregs[GICD_CTLR]&(1<<31))
-			;
+		if(enable)
+			gicspimask(intid, 0);
 	}
 	unlock(&vctllock);
+}
+
+/* Distributor setup leaves all SPIs masked until explicitly enabled. */
+void
+gicspiintrinit(int irq, void (*f)(Ureg*, void*), void *a)
+{
+	gicintrinit(irq, f, a, 0);
+}
+
+void
+intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
+{
+	if(BUSTYPE(tbdf) == BusPCI)
+		pciintrenable(tbdf, f, a);
+	else if(tbdf == BUSUNKNOWN)
+		gicintrinit(irq, f, a, 1);
 }
 
 void
