@@ -427,17 +427,6 @@ txhasroom(void *v)
 }
 
 static void
-txwaitroom(void)
-{
-	while(!txhasroom(&vsock.tx)){
-		if(up != nil && islo())
-			tsleep(&vsock.tx, txhasroom, &vsock.tx, 1000);
-		else
-			coherence();
-	}
-}
-
-static void
 rxpost(int i)
 {
 	Vqueue *q = &vsock.rx;
@@ -529,7 +518,7 @@ peerfree(Vsconv *cv)
 
 /*
  * low-level packet senders.  vssendraw serialises on the shared tx
- * queue (vsock.txl) and waits for a free descriptor (txwaitroom);
+ * queue (vsock.txl) and waits for a free descriptor;
  * it never blocks on peer credit -- callers that send OpRw are
  * responsible for having already checked peerfree().
  */
@@ -552,7 +541,17 @@ vssendraw(uvlong dcid, u32int dport, uvlong scid, u32int sport,
 			op, scid, sport, dcid, dport, len, bufalloc, fwdcnt);
 
 	qlock(&vsock.txl);
-	txwaitroom();
+	while(!txhasroom(&vsock.tx)){
+		if(up != nil && islo()){
+			if(waserror()){
+				qunlock(&vsock.txl);
+				nexterror();
+			}
+			tsleep(&vsock.tx, txhasroom, &vsock.tx, 1000);
+			poperror();
+		}else
+			coherence();
+	}
 
 	ilock(&vsock.il);
 	/*
