@@ -49,9 +49,7 @@ trapinit(void)
 		/* disable everything */
 		intrsoff();
 
-		v = mallocalign(0x80*4*4, 1<<11, 0, 0);
-		if(v == nil)
-			panic("no memory for vector table");
+		v = BOOTCODE->vector;
 
 		setupvector(&v[0x000/4], vtrap,	vtrap0);
 		setupvector(&v[0x080/4], virq,	vtrap0);

@@ -279,19 +279,15 @@ getrregs(int machno)
 	 * Affinity match failed (VZ zeroes the field).  Fall back to
 	 * positional indexing: cpu N uses the Nth redistributor.
 	 *
-	 * The per-cpu redistributor size (stride) is GICRFRAME unless
-	 * the device tree advertised a redistributor region whose size
-	 * divides evenly by the cpu count -- in which case that quotient
-	 * is the authoritative stride (it accounts for GICv4/VLPI
-	 * layouts where each cpu's redistributor is 0x40000, not
-	 * 0x20000).  This is the guest-visible equivalent of Apple's
-	 * hv_gic_get_redistributor_size(): total region / ncpu.
+	 * The DTB region covers all presented CPUs, including CPUs omitted
+	 * by *ncpu. Use its per-CPU stride when it is a whole number of
+	 * GICRFRAMEs; otherwise keep the default RD+SGI pair size.
 	 */
 	{
 		uintptr stride = GICRFRAME;
 
-		if(gicrsize != 0 && conf.nmach > 0){
-			uintptr s = (uintptr)(gicrsize / conf.nmach);
+		if(ndtbcpu > 0 && gicrsize % ndtbcpu == 0){
+			uintptr s = (uintptr)(gicrsize / ndtbcpu);
 			if(s >= GICRFRAME && (s % GICRFRAME) == 0)
 				stride = s;
 		}
@@ -327,6 +323,14 @@ intrsoff(void)
 	dregs[GICD_CTLR] = 0;
 	coherence();
 	while(dregs[GICD_CTLR]&(1<<31))
+		;
+}
+
+/* GICR_CTLR.RWP is bit 3 in the redistributor for this CPU. */
+static void
+gicrwaitrwp(volatile u32int *rregs)
+{
+	while(rregs[GICR_CTLR] & (1<<3))
 		;
 }
 
@@ -395,19 +399,16 @@ intrinit(void)
 		rregs[GICR_IGROUPR0 + (i/32)] = -1;
 
 		rregs[GICR_ISENABLER0 + (i/32)] = -1;
-		while(rregs[GICR_CTLR]&(1<<3))
-			;
+		gicrwaitrwp(rregs);
 		rregs[GICR_ICENABLER0 + (i/32)] = -1;
-		while(dregs[GICD_CTLR]&(1<<31))
-			;
+		gicrwaitrwp(rregs);
 		rregs[GICR_ICACTIVER0 + (i/32)] = -1;
 	}
 	for(i = 0; i < n; i += 4){
 		rregs[GICR_IPRIORITYR0 + (i/4)] = 0;
 	}
 	coherence();
-	while(rregs[GICR_CTLR]&(1<<3))
-		;
+	gicrwaitrwp(rregs);
 
 	coherence();
 
@@ -474,20 +475,12 @@ fiq(Ureg *ureg)
 	syswr(ICC_EOIR1_EL1, intid);
 }
 
-void
-intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
+static void
+gicintrinit(int irq, void (*f)(Ureg*, void*), void *a, int enable)
 {
 	Vctl *v;
 	u32int intid;
 	int cpu, prio;
-
-	if(BUSTYPE(tbdf) == BusPCI){
-		pciintrenable(tbdf, f, a);
-		return;
-	}
-
-	if(tbdf != BUSUNKNOWN)
-		return;
 
 	prio = 0x80;
 	intid = irq;
@@ -523,18 +516,31 @@ intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
 		coherence();
 		rregs[GICR_ISENABLER0] = 1 << (intid%32);
 		coherence();
-		while(rregs[GICR_CTLR]&(1<<3))
-			;
+		gicrwaitrwp(rregs);
 	} else {
 		dregs[GICD_IPRIORITYR0 + (intid/4)] |= prio << ((intid%4) << 3);
 		dregs[GICD_TARGETSR0 + (intid/4)] |= (1<<cpu) << ((intid%4) << 3);
 		coherence();
-		dregs[GICD_ISENABLER0 + (intid/32)] = 1 << (intid%32);
-		coherence();
-		while(dregs[GICD_CTLR]&(1<<31))
-			;
+		if(enable)
+			gicspimask(intid, 0);
 	}
 	unlock(&vctllock);
+}
+
+/* Distributor setup leaves all SPIs masked until explicitly enabled. */
+void
+gicspiintrinit(int irq, void (*f)(Ureg*, void*), void *a)
+{
+	gicintrinit(irq, f, a, 0);
+}
+
+void
+intrenable(int irq, void (*f)(Ureg*, void*), void *a, int tbdf, char *)
+{
+	if(BUSTYPE(tbdf) == BusPCI)
+		pciintrenable(tbdf, f, a);
+	else if(tbdf == BUSUNKNOWN)
+		gicintrinit(irq, f, a, 1);
 }
 
 void

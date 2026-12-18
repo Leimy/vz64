@@ -50,6 +50,13 @@ typedef void		KMap;
  */
 #define AOUT_MAGIC	(R_MAGIC)
 
+/* Runtime-generated EL1 code in a reserved page of the boot text mapping. */
+typedef struct {
+	u32int	vector[0x800/sizeof(u32int)];
+	ulong	sysreg[256];
+} Bootcode;
+#define BOOTCODE	((Bootcode*)(L1BOT - BY2PG))
+
 struct Label
 {
 	uintptr	sp;

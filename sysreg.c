@@ -16,9 +16,11 @@
 static void*
 mkinstr(ulong wd)
 {
-	static ulong ib[256], *ep[MAXMACH+1];
+	static ulong *ep[MAXMACH+1];
 	static Lock lk;
-	ulong *ip, *ie;
+	ulong *ib, *ip, *ie;
+
+	ib = BOOTCODE->sysreg;
 
 	ie = ep[m->machno];
 	for(ip = ib; ip < ie; ip += 2)
@@ -30,7 +32,7 @@ mkinstr(ulong wd)
 	for(; ip < ie; ip += 2)
 		if(*ip == wd)
 			goto Found;
-	if(ip >= &ib[nelem(ib)])
+	if(ip >= ib + nelem(BOOTCODE->sysreg))
 		panic("mkinstr: out of instrucuction buffer");
 	ip[0] = wd;
 	ip[1] = 0xd65f03c0;	// RETURN

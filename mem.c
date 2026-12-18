@@ -4,8 +4,6 @@
 #include "dat.h"
 #include "fns.h"
 
-#define INITMAP	(ROUND((uintptr)end + BY2PG, PGLSZ(1))-KZERO)
-
 /*
  * Create initial identity map in top-level page table
  * (L1BOT) for TTBR0. This page table is only used until
@@ -14,19 +12,20 @@
 void
 mmuidmap(uintptr *l1bot)
 {
-	uintptr pa, pe, attr;
+	uintptr pa, block, attr;
 
-	/* VDRAM */
-	attr = PTEWRITE | PTEAF | PTEKERNEL | PTEUXN | PTESH(SHARE_INNER);
-	pe = -KZERO;
-	for(pa = VDRAM - KZERO; pa < pe; pa += PGLSZ(PTLEVELS-1))
+	block = PGLSZ(PTLEVELS-1);
+	attr = PTEWRITE | PTEAF | PTEKERNEL | PTEUXN | PTENG | PTESH(SHARE_INNER);
+	for(pa = (VDRAM - KZERO) & -block; pa < (uintptr)-KZERO; pa += block){
+		if(pa >= TEXTBLOCKEND)
+			attr |= PTEPXN;
 		l1bot[PTLX(pa, PTLEVELS-1)] = pa | PTEVALID | PTEBLOCK | attr;
+	}
 }
 
 /*
  * Create initial shared kernel page table (L1) for TTBR1.
- * This page table coveres the INITMAP and VIRTIO,
- * and later we fill the ram mappings in meminit().
+ * Map the bootstrap image and device window here. meminit() adds free RAM.
  */
 void
 mmu0init(uintptr *l1)
@@ -35,9 +34,12 @@ mmu0init(uintptr *l1)
 
 	/* DRAM - INITMAP */
 	attr = PTEWRITE | PTEAF | PTEKERNEL | PTEUXN | PTESH(SHARE_INNER);
-	pe = VDRAM - KZERO + 0x80000000;	/* map all 2GB: VZ puts DTB near top of RAM */
-	for(pa = VDRAM - KZERO, va = VDRAM; pa < pe; pa += PGLSZ(1), va += PGLSZ(1))
+	pe = INITMAP;
+	for(pa = VDRAM - KZERO, va = VDRAM; pa < pe; pa += PGLSZ(1), va += PGLSZ(1)){
+		if(pa >= TEXTBLOCKEND)
+			attr |= PTEPXN;
 		l1[PTL1X(va, 1)] = pa | PTEVALID | PTEBLOCK | attr;
+	}
 
 	/* VIRTIO */
 	attr = PTEWRITE | PTEAF | PTEKERNEL | PTEUXN | PTEPXN | PTESH(SHARE_OUTER) | PTEDEVICE;
@@ -67,16 +69,17 @@ void
 meminit(void)
 {
 	char *p;
-	uintptr l = GiB + 128 * MiB;
+	uintptr l = VDRAM - KZERO + 128 * MiB;
 
 	if(p = getconf("*maxmem"))
 		l = strtoull(p, 0, 0);
-	conf.mem[0].base = PGROUND((uintptr)end - KZERO);
+	/* Keep allocator pages out of text blocks and the PCI vmap arena. */
+	conf.mem[0].base = MAX(PGROUND((uintptr)end - KZERO), TEXTBLOCKEND);
+	l = MIN(l, VMAP - KZERO) & -BY2PG;
+	if(l <= conf.mem[0].base)
+		panic("meminit: no RAM above kernel (limit %#p)", l);
 	conf.mem[0].limit = l;
-
-	if(l > KLIMIT)
-		l = KLIMIT;
 	kmapram(conf.mem[0].base, l);
-
-	conf.mem[0].npage = (conf.mem[0].limit - conf.mem[0].base)/BY2PG;
+	flushtlb();
+	conf.mem[0].npage = (l - conf.mem[0].base)/BY2PG;
 }

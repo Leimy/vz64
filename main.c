@@ -59,15 +59,17 @@ void
 confinit(void)
 {
 	int userpcnt;
+	long ncpu;
 	ulong kpages;
 	char *p;
 	int i;
 
-	conf.nmach = 1;
+	ncpu = 1;
 	if(p = getconf("*ncpu"))
-		conf.nmach = strtol(p, 0, 0);
-	if(conf.nmach > MAXMACH)
-		conf.nmach = MAXMACH;
+		ncpu = strtol(p, 0, 0);
+	if(ndtbcpu > 0 && ncpu > ndtbcpu)
+		ncpu = ndtbcpu;
+	conf.nmach = MAX(1, MIN(ncpu, MAXMACH));
 
 	if(p = getconf("service")){
 		if(strcmp(p, "cpu") == 0)
@@ -154,7 +156,7 @@ mpinit(void)
 		 * none at all.  Fall back to aff0 = i only if the DTB
 		 * gave us nothing.
 		 */
-		if(i < ncpumpid)
+		if(i < ndtbcpu)
 			mpid = cpumpid[i] & 0xFF00FFFFFFULL;
 		else
 			mpid = (self & ~0xFFULL) | i;
@@ -164,13 +166,22 @@ mpinit(void)
 		u.r2 = PADDR(_start);
 		u.r3 = i;		/* context_id: secondary's machno, passed in R0 */
 		if(getconf("*smpdebug") != nil)
-			iprint("mpinit: CPU_ON cpu%d mpid %#llux (dtb cpumpid[%d] %#llux ncpumpid %d) entry %#llux\n",
-				i, mpid, i, (i < ncpumpid) ? cpumpid[i] : 0ULL,
-				ncpumpid, (uvlong)PADDR(_start));
+			iprint("mpinit: CPU_ON cpu%d mpid %#llux (dtb cpumpid[%d] %#llux ndtbcpu %d) entry %#llux\n",
+				i, mpid, i, (i < ndtbcpu) ? cpumpid[i] : 0ULL,
+				ndtbcpu, (uvlong)PADDR(_start));
 		hvccall(&u);
-		if(u.r0 != 0)
-			print("mpinit: PSCI CPU_ON cpu%d (mpid %#llux) failed: %lld\n",
-				i, mpid, (vlong)u.r0);
+		if(u.r0 != 0){
+			/*
+			 * Keep the scheduler's CPU IDs contiguous. Publish the
+			 * new count before CPU 0 enters the startup barrier.
+			 */
+			iprint("mpinit: PSCI CPU_ON cpu%d (mpid %#llux) failed: %d; starting %d of %lud CPUs\n",
+				i, mpid, (s32int)u.r0, i, conf.nmach);
+			conf.nmach = i;
+			conf.copymode = i > 1;
+			coherence();
+			break;
+		}
 	}
 	synccycles();
 }
